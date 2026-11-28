@@ -19,11 +19,11 @@ import { buildShowFile, readShowFile, planMerge, encodeLeadQr, decodeLeadQr, sam
 import { readTable, detectColumns, buildEntries, findEntry, fillFromEntry } from './roster.js';
 import {
   seedTags, tagName, findTag, entryLabel, normalizeEntries, namesForSharing, newTagId,
-  isTagEntry, tagEntry, entryId, sameName, interestList
+  isTagEntry, tagEntry, entryId, sameName, interestList, isLockedTag
 } from './tags.js';
 import { countryValue, displayCountry, countrySearchText, suggestCountries } from './countries.js';
 
-export const APP_VERSION = '1.5.0';
+export const APP_VERSION = '1.5.1';
 
 /** Leads saved with tags and country codes (1.5.0). Older leads are converted when the app starts. */
 const LEAD_SCHEMA = 2;
@@ -105,6 +105,17 @@ async function loadAll() {
   if (map.options) await store.remove('settings', 'options');
   state.shows = shows.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   state.leads = await upgradeLeads(leads);
+  // A tag someone added with a locked tag's name was folded into it: point leads there.
+  const replaced = Object.entries(seeded.replaced || {});
+  if (replaced.length) {
+    const swap = (entries) => [...new Set((entries || []).map((e) => {
+      const hit = replaced.find(([from]) => e === tagEntry(from));
+      return hit ? tagEntry(hit[1]) : e;
+    }))];
+    const changed = state.leads.filter((l) => replaced.some(([from]) => [...(l.interests || []), ...(l.followups || [])].includes(tagEntry(from))))
+      .map((l) => ({ ...l, interests: swap(l.interests), followups: swap(l.followups) }));
+    await saveLeads(changed);
+  }
   state.rosters = new Map(rosters.map((r) => [r.showId, r]));
   const last = map.currentShow;
   state.showId = state.shows.some((s) => s.id === last) ? last : (state.shows.at(-1)?.id || null);
@@ -1243,27 +1254,33 @@ function leadsScreen() {
   const show = currentShow();
   if (!show) return noShows(t('tab.leads'));
   const all = showLeads();
-  const q = state.search.trim().toLowerCase();
-  let list = all;
-  if (state.leadFilter === 'hot') list = list.filter((l) => l.priority === 'hot');
-  if (state.leadFilter === 'todo') list = list.filter((l) => !l.followedUp);
-  if (q) {
-    // Accents don't matter ("cesko" finds Česko); a country is found by its code or
-    // its name in either language, a tag by its name.
-    const fold = (v) => v.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
-    const query = fold(q);
-    list = list.filter((l) => fold([l.name, l.company, l.school, l.field, l.jobTitle, countrySearchText(l.country), l.email, l.notes, l.capturedBy, l.badgeCode,
-      ...labels(l, 'interests'), ...labels(l, 'followups')].filter(Boolean).join(' ')).includes(query));
-  }
-  const searchInput = h('input', { type: 'search', placeholder: t('leads.search'), 'aria-label': t('leads.search'), value: state.search, enterkeyhint: 'search' });
-  searchInput.addEventListener('input', () => {
-    state.search = searchInput.value;
-    const pos = searchInput.selectionStart;
-    render();
-    const again = $root.querySelector('input[type=search]');
-    again.focus();
-    try { again.setSelectionRange(pos, pos); } catch { /* not supported for search inputs everywhere */ }
-  });
+
+  /** The leads matching the search and filter, grouped by day. */
+  const results = () => {
+    let list = all;
+    if (state.leadFilter === 'hot') list = list.filter((l) => l.priority === 'hot');
+    if (state.leadFilter === 'todo') list = list.filter((l) => !l.followedUp);
+    const q = state.search.trim();
+    if (q) {
+      // Accents don't matter ("cesko" finds Česko); a country is found by its code or
+      // its name in either language, a tag by its name.
+      const fold = (v) => v.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+      const query = fold(q);
+      list = list.filter((l) => fold([l.name, l.company, l.school, l.field, l.jobTitle, countrySearchText(l.country), l.email, l.notes, l.capturedBy, l.badgeCode,
+        ...labels(l, 'interests'), ...labels(l, 'followups')].filter(Boolean).join(' ')).includes(query));
+    }
+    if (!list.length) return [h('div', { class: 'empty' }, h('h2', { text: t('leads.noMatch') }))];
+    const byDay = new Map();
+    for (const lead of list) {
+      const key = dayKey(lead.createdAt);
+      if (!byDay.has(key)) byDay.set(key, []);
+      byDay.get(key).push(lead);
+    }
+    return [...byDay].map(([key, leads]) => {
+      const header = key === todayKey() ? t('common.today') : fmtDayLong(leads[0].createdAt);
+      return section(`${header} · ${leads.length}`, leads.map(leadRow));
+    });
+  };
 
   const out = [
     h('h1', { class: 'large-title', text: t('tab.leads') }),
@@ -1285,28 +1302,25 @@ function leadsScreen() {
       input));
   }
 
+  // Typing only refreshes the list below; the search field itself is never redrawn,
+  // so the keyboard stays put.
+  const resultsBox = h('div', { class: 'lead-results' }, results());
+  const searchInput = h('input', { type: 'search', placeholder: t('leads.search'), 'aria-label': t('leads.search'), value: state.search, enterkeyhint: 'search' });
+  searchInput.addEventListener('input', () => {
+    state.search = searchInput.value;
+    resultsBox.replaceChildren(...results());
+  });
+  searchInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') searchInput.blur(); });
+
   out.push(
     h('div', { class: 'search' }, icon('search'), searchInput),
     h('div', { class: 'filter' }, segmented([
       { value: 'all', label: t('leads.filter.all') },
       { value: 'hot', label: t('leads.filter.hot') },
       { value: 'todo', label: t('leads.filter.todo') }
-    ], state.leadFilter, (v) => { state.leadFilter = v; setTimeout(render, 120); }, t('tab.leads')))
+    ], state.leadFilter, (v) => { state.leadFilter = v; setTimeout(() => resultsBox.replaceChildren(...results()), 120); }, t('tab.leads'))),
+    resultsBox
   );
-  if (!list.length) {
-    out.push(h('div', { class: 'empty' }, h('h2', { text: t('leads.noMatch') })));
-    return out;
-  }
-  const byDay = new Map();
-  for (const lead of list) {
-    const key = dayKey(lead.createdAt);
-    if (!byDay.has(key)) byDay.set(key, []);
-    byDay.get(key).push(lead);
-  }
-  for (const [key, leads] of byDay) {
-    const header = key === todayKey() ? t('common.today') : fmtDayLong(leads[0].createdAt);
-    out.push(section(`${header} · ${leads.length}`, leads.map(leadRow)));
-  }
   return out;
 }
 
@@ -1429,11 +1443,14 @@ function optionsPageContent(listKey, page) {
     const name = tagName(tag, lang);
     const label = h('button', { type: 'button', class: 'row-label rename', text: name, 'aria-label': t('options.rename', { value: name }) });
     label.addEventListener('click', () => startRename(tag, label));
+    // Locked tags can be renamed and moved, not removed.
     const row = h('div', { class: 'row', 'data-index': String(index) },
-      h('button', {
-        type: 'button', class: 'mini-button remove', 'aria-label': `${t('common.delete')} ${name}`,
-        onClick: () => collapse(row, () => removeTag(tag))
-      }, icon('minusCircle')),
+      isLockedTag(tag.id)
+        ? h('span', { class: 'mini-button locked', 'aria-hidden': 'true' })
+        : h('button', {
+          type: 'button', class: 'mini-button remove', 'aria-label': `${t('common.delete')} ${name}`,
+          onClick: () => collapse(row, () => removeTag(tag))
+        }, icon('minusCircle')),
       label,
       h('span', { class: 'grip', role: 'img', 'aria-label': t('options.reorder', { value: name }) }, icon('grip')));
     return row;
@@ -1558,8 +1575,11 @@ function openMergeTags(listKey, page) {
       if (!keep) return;
       // The tag that stays: the one picked, or (if a plain name was picked) the first
       // tag among those merged, renamed to that name.
-      const survivor = keep.tag || chosen.find((item) => item.tag)?.tag || null;
-      if (survivor && !keep.tag) survivor.name = keep.label;
+      // A locked tag is never merged away: it stays and takes the name picked.
+      const locked = chosen.filter((item) => item.tag && isLockedTag(item.tag.id));
+      if (locked.length > 1) { toast(t('tags.merge.lockedTwo')); return; }
+      const survivor = locked[0]?.tag || keep.tag || chosen.find((item) => item.tag)?.tag || null;
+      if (survivor && keep.tag !== survivor) survivor.name = keep.label;
       const target = survivor ? tagEntry(survivor.id) : keep.entries[0];
       const merging = new Set(chosen.flatMap((item) => item.entries));
       const changed = [];

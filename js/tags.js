@@ -5,6 +5,7 @@
  *
  * Built-in tags are the same on every phone, so leads from colleagues match.
  * A built-in tag has an English name and, if it switches with the language, a Czech one.
+ * Locked tags can be renamed and moved but not removed; a phone missing one gets it back.
  * Tags people add have one name, used in both languages.
  * The functions here are pure (no storage, no interface) so they are easy to test.
  */
@@ -13,9 +14,9 @@ export const TAG_LISTS = ['business', 'career', 'followups'];
 
 export const BUILTIN_TAGS = {
   business: [
-    { id: 'b.fiber', en: 'Fiber Optic Connectivity' },
-    { id: 'b.opto', en: 'Opto / Electronic Technology' },
-    { id: 'b.services', en: 'Services', also: ['Služby'] },
+    { id: 'b.fiber', en: 'Fiber Optic Connectivity', locked: true },
+    { id: 'b.opto', en: 'Opto / Electronic Technology', locked: true },
+    { id: 'b.services', en: 'Services', also: ['Služby'], locked: true },
     { id: 'b.partnership', en: 'Partnership', cs: 'Spolupráce' },
     { id: 'b.supplier', en: 'Becoming a supplier', cs: 'Stát se dodavatelem' },
     { id: 'b.careers', en: 'Careers', cs: 'Kariéra' }
@@ -39,6 +40,9 @@ export const BUILTIN_TAGS = {
 const BUILTIN = new Map(Object.values(BUILTIN_TAGS).flat().map((d) => [d.id, d]));
 const ALL_BUILTIN_IDS = [...BUILTIN.keys()];
 
+/** A tag that can't be removed (it can still be renamed and moved). */
+export const isLockedTag = (id) => Boolean(BUILTIN.get(id)?.locked);
+
 export const isTagEntry = (entry) => typeof entry === 'string' && entry.startsWith('#');
 export const tagEntry = (id) => `#${id}`;
 export const entryId = (entry) => entry.slice(1);
@@ -57,11 +61,13 @@ export function defaultTags() {
 
 /**
  * Add built-in tags this phone hasn't had yet (new in an update). A built-in tag
- * someone deleted is not added back.
- * @returns {{tags: object, seeded: string[], changed: boolean}}
+ * someone deleted is not added back, except locked ones, which always return
+ * (in their usual place). A tag someone added with a locked tag's name is folded into it.
+ * @returns {{tags: object, seeded: string[], changed: boolean, replaced: Record<string, string>}}
+ *   replaced: ids of folded tags → the locked tag's id, for updating leads
  */
 export function seedTags(stored, seeded) {
-  if (!stored) return { tags: defaultTags(), seeded: ALL_BUILTIN_IDS.slice(), changed: true };
+  if (!stored) return { tags: defaultTags(), seeded: ALL_BUILTIN_IDS.slice(), changed: true, replaced: {} };
   const tags = Object.fromEntries(TAG_LISTS.map((key) => [key, Array.isArray(stored[key]) ? stored[key].slice() : []]));
   const had = new Set(seeded || []);
   let changed = false;
@@ -73,7 +79,31 @@ export function seedTags(stored, seeded) {
       changed = true;
     }
   }
-  return { tags, seeded: [...had], changed };
+  const replaced = {};
+  for (const key of TAG_LISTS) {
+    const builtins = BUILTIN_TAGS[key];
+    builtins.forEach((def, order) => {
+      if (!def.locked) return;
+      const list = tags[key];
+      // A tag of someone's own with this name becomes the locked tag again.
+      for (const tag of list.slice()) {
+        if (!BUILTIN.has(tag.id) && tag.name && [def.en, def.cs, ...(def.also || [])].some((n) => n && sameName(n, tag.name))) {
+          replaced[tag.id] = def.id;
+          list.splice(list.indexOf(tag), 1);
+          changed = true;
+        }
+      }
+      if (!list.some((t) => t.id === def.id)) {
+        // Back in its usual place: after the built-in tags that come before it.
+        const before = builtins.slice(0, order).map((d) => d.id);
+        let at = 0;
+        list.forEach((t, i) => { if (before.includes(t.id)) at = i + 1; });
+        list.splice(at, 0, { id: def.id });
+        changed = true;
+      }
+    });
+  }
+  return { tags, seeded: [...had], changed, replaced };
 }
 
 /** A tag's name in a language. */

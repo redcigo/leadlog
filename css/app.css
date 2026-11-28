@@ -1175,6 +1175,9 @@ body.receded .page.in { transform: scale(0.94); filter: brightness(0.92); }
 .mini-button.remove { color: var(--red); }
 .mini-button.add { color: var(--green); }
 
+/* The lead list under the search field is refreshed on its own while typing. */
+.lead-results { display: contents; }
+
 /* Tag names: tap to rename in place. */
 .row .row-label.rename {
   padding: 0;
