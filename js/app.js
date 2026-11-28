@@ -17,23 +17,16 @@ import {
 } from './ui.js';
 import { buildShowFile, readShowFile, planMerge, encodeLeadQr, decodeLeadQr, sameShow, LEAD_QR_PREFIX } from './sharing.js';
 import { readTable, detectColumns, buildEntries, findEntry, fillFromEntry } from './roster.js';
+import {
+  seedTags, tagName, findTag, entryLabel, normalizeEntries, namesForSharing, newTagId,
+  isTagEntry, tagEntry, entryId, sameName, interestList
+} from './tags.js';
+import { countryValue, displayCountry, countrySearchText, suggestCountries } from './countries.js';
 
-export const APP_VERSION = '1.4.0';
+export const APP_VERSION = '1.5.0';
 
-/* ---------- Defaults (neutral; edit them in Settings) ---------- */
-
-const DEFAULT_OPTIONS = {
-  en: {
-    business: ['Products', 'Services', 'Partnership', 'Becoming a supplier', 'Careers'],
-    career: ['Internship', 'Part-time job', 'Full-time job', 'Thesis topic', 'Summer job'],
-    followups: ['Reach out by email', 'Send information', 'Arrange a meeting', 'Call back', 'Pass to a colleague']
-  },
-  cs: {
-    business: ['Produkty', 'Služby', 'Spolupráce', 'Stát se dodavatelem', 'Kariéra'],
-    career: ['Stáž', 'Brigáda', 'Plný úvazek', 'Téma závěrečné práce', 'Letní brigáda'],
-    followups: ['Napsat e-mail', 'Poslat informace', 'Domluvit schůzku', 'Zavolat zpět', 'Předat kolegovi']
-  }
-};
+/** Leads saved with tags and country codes (1.5.0). Older leads are converted when the app starts. */
+const LEAD_SCHEMA = 2;
 
 /** Pause on the green "found" frame before the lead form opens. */
 const SCAN_CONFIRM_MS = 700;
@@ -41,7 +34,7 @@ const SCAN_CONFIRM_MS = 700;
 /* ---------- State ---------- */
 
 const state = {
-  settings: { language: 'auto', userName: '', company: '', options: null, cameraAllowed: false, scanMode: 'badge' },
+  settings: { language: 'auto', userName: '', company: '', tags: null, cameraAllowed: false, scanMode: 'badge' },
   shows: [],
   showId: null,
   leads: [],
@@ -80,7 +73,15 @@ const currentShow = () => state.shows.find((s) => s.id === state.showId) || null
 const showById = (id) => state.shows.find((s) => s.id === id) || null;
 const leadsOf = (showId) => state.leads.filter((l) => l.showId === showId).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 const showLeads = () => leadsOf(state.showId);
-const options = () => state.settings.options;
+/** A tag list: 'business', 'career' or 'followups'. */
+const tagList = (key) => state.settings.tags[key];
+const saveTags = () => store.setSetting('tags', state.settings.tags);
+const showTypeOf = (lead) => showById(lead.showId)?.type || 'business';
+/** A lead's interests or follow-ups as names, in a language. */
+const labels = (lead, key, lang = language()) => {
+  const listKey = key === 'followups' ? 'followups' : interestList(showTypeOf(lead));
+  return (lead[key] || []).map((entry) => entryLabel(entry, tagList(listKey), lang, lead.tagNames));
+};
 const me = () => state.settings.userName;
 /** A lead that only has a badge ID and no name yet. */
 const isIdOnly = (l) => l.badgeCode && !l.badgeHasDetails && !l.name;
@@ -97,13 +98,54 @@ async function loadAll() {
   state.settings.cameraAllowed = Boolean(map.cameraAllowed);
   state.settings.scanMode = map.scanMode || 'badge';
   state.settings.readerReady = map.readerReady || '';
-  state.settings.options = map.options || structuredClone(DEFAULT_OPTIONS[language()]);
-  if (!map.options) await store.setSetting('options', state.settings.options);
+  // 1.5.0: the old option lists are replaced by the built-in tags (once).
+  const seeded = seedTags(map.tags || null, map.tagsSeeded);
+  state.settings.tags = seeded.tags;
+  if (seeded.changed) await Promise.all([saveTags(), store.setSetting('tagsSeeded', seeded.seeded)]);
+  if (map.options) await store.remove('settings', 'options');
   state.shows = shows.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  state.leads = leads;
+  state.leads = await upgradeLeads(leads);
   state.rosters = new Map(rosters.map((r) => [r.showId, r]));
   const last = map.currentShow;
   state.showId = state.shows.some((s) => s.id === last) ? last : (state.shows.at(-1)?.id || null);
+}
+
+/**
+ * Bring a lead up to date: interests and follow-ups as tags where they match,
+ * country as a code where it's recognised. Used for older leads and for leads
+ * received from colleagues.
+ */
+function normalizeLead(lead, showType) {
+  const names = lead.tagNames && typeof lead.tagNames === 'object' ? lead.tagNames : undefined;
+  const out = {
+    ...lead,
+    interests: normalizeEntries(lead.interests, tagList(interestList(showType)), names),
+    followups: normalizeEntries(lead.followups, tagList('followups'), names),
+    schema: LEAD_SCHEMA
+  };
+  if (out.country) out.country = countryValue(out.country);
+  delete out.tagNames;
+  return out;
+}
+
+/** A lead as sent to a colleague: with the names of its own tags, so their phone can match them. */
+function shareable(lead) {
+  const list = tagList(interestList(showTypeOf(lead)));
+  const tagNames = { ...(lead.tagNames || {}), ...namesForSharing(lead.interests, list), ...namesForSharing(lead.followups, tagList('followups')) };
+  return Object.keys(tagNames).length ? { ...lead, tagNames } : lead;
+}
+
+async function upgradeLeads(leads) {
+  const byShow = new Map(state.shows.map((s) => [s.id, s.type]));
+  const changed = [];
+  const result = leads.map((lead) => {
+    if (lead.schema >= LEAD_SCHEMA) return lead;
+    const updated = normalizeLead(lead, byShow.get(lead.showId) || 'business');
+    changed.push(updated);
+    return updated;
+  });
+  if (changed.length) await store.putMany(changed.map((value) => ({ store: 'leads', value })));
+  return result;
 }
 
 async function selectShow(id) {
@@ -431,6 +473,50 @@ const CARD_FIELDS = {
 };
 
 /**
+ * Country suggestions under the Country field, as you type. The best match is
+ * highlighted; Enter takes it (or keeps the text if nothing matches) and moves on.
+ */
+function countrySuggestions(input, onDone, onChange) {
+  const box = h('div', { class: 'suggest', role: 'listbox', 'aria-label': t('lead.country.suggestions'), hidden: true });
+  input.closest('.row').after(box);
+  input.setAttribute('role', 'combobox');
+  input.setAttribute('aria-autocomplete', 'list');
+  input.setAttribute('aria-expanded', 'false');
+  let items = [];
+  const hide = () => { items = []; box.hidden = true; box.replaceChildren(); input.setAttribute('aria-expanded', 'false'); };
+  const take = (item) => {
+    input.value = item.name;
+    hide();
+    onChange();
+    onDone();
+  };
+  const show = () => {
+    const typed = input.value.trim();
+    items = typed ? suggestCountries(typed, language(), 4) : [];
+    // Nothing to suggest once the field already holds a country's full name.
+    if (items.length && sameName(items[0].name, typed)) items = [];
+    if (!items.length) { hide(); return; }
+    box.replaceChildren(...items.map((item, i) => {
+      const row = h('button', { type: 'button', class: `row suggest-row${i === 0 ? ' active' : ''}`, role: 'option', 'aria-selected': String(i === 0), tabindex: '-1' },
+        h('span', { class: 'suggest-pad', 'aria-hidden': 'true' }), h('span', { class: 'row-label', text: item.name }));
+      row.addEventListener('pointerdown', (e) => e.preventDefault()); // keep the keyboard open
+      row.addEventListener('click', () => take(item));
+      return row;
+    }));
+    box.hidden = false;
+    input.setAttribute('aria-expanded', 'true');
+  };
+  input.addEventListener('input', show);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (items.length) take(items[0]); else onDone();
+    } else if (e.key === 'Escape') hide();
+  });
+  input.addEventListener('blur', () => setTimeout(hide, 120));
+}
+
+/**
  * @param {object|null} lead existing lead, or null for a new one
  * @param {object} [prefill] values for a new lead (from a scan or a colleague)
  * @param {{photoBlob?: Blob, fromCard?: boolean}} [extras] a photo to attach, and whether the details were read from a business card
@@ -574,12 +660,26 @@ function openLeadEditor(lead, prefill, extras = {}) {
       onClick: () => { sheet.close(); setTimeout(openScanner, 200); }
     }, icon('qr', 'row-chevron'), h('span', { class: 'row-label', text: t('capture.scan') }))]));
   }
-  content.push(section(type === 'career' ? t('lead.section.student') : t('lead.section.contact'),
-    fields.map(([key, label, opts]) => fieldRow(`lead-${key}`, label, data[key], opts))));
+  const contactRows = fields.map(([key, label, opts]) => fieldRow(`lead-${key}`, label, key === 'country' ? displayCountry(data.country, language()) : data[key], opts));
+  content.push(section(type === 'career' ? t('lead.section.student') : t('lead.section.contact'), contactRows));
+  // Enter moves on to the next field; in Country it first takes the highlighted suggestion.
+  const inputs = contactRows.map((row) => row.querySelector('input'));
+  const focusAfter = (input) => {
+    const next = inputs[inputs.indexOf(input) + 1];
+    if (next) next.focus(); else input.blur();
+  };
+  for (const input of inputs) {
+    if (input.id === 'lead-country') countrySuggestions(input, () => focusAfter(input), markDirty);
+    else input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); focusAfter(input); } });
+  }
   content.push(errorEl);
-  content.push(section(type === 'career' ? t('lead.interests.career') : t('lead.interests.business'),
-    checklist(type === 'career' ? options().career : options().business, interests, markDirty)));
-  content.push(section(t('lead.followups'), checklist(options().followups, followups, markDirty)));
+  const tagRows = (listKey, selected) => {
+    const list = tagList(listKey);
+    return checklist(list.map((tag) => ({ value: tagEntry(tag.id), label: tagName(tag, language()) })), selected, markDirty,
+      (entry) => entryLabel(entry, list, language(), data.tagNames));
+  };
+  content.push(section(type === 'career' ? t('lead.interests.career') : t('lead.interests.business'), tagRows(interestList(type), interests)));
+  content.push(section(t('lead.followups'), tagRows('followups', followups)));
   content.push(section(t('lead.priority'), [h('div', { class: 'row segment-row' },
     segmented([
       { value: 'hot', label: t('lead.priority.hot') },
@@ -628,6 +728,7 @@ function openLeadEditor(lead, prefill, extras = {}) {
   const save = async () => {
     const value = (id) => (document.getElementById(id)?.value || '').trim();
     for (const [key] of fields) data[key] = value(`lead-${key}`);
+    if ('country' in data) data.country = countryValue(data.country);
     data.notes = value('lead-notes');
     if (!(data.name || data.company || data.school || data.email || data.phone || data.badgeCode)) {
       errorEl.textContent = t('lead.required');
@@ -644,6 +745,7 @@ function openLeadEditor(lead, prefill, extras = {}) {
     errorEl.hidden = true;
     data.interests = [...interests];
     data.followups = [...followups];
+    data.schema = LEAD_SCHEMA;
     data.priority = priority;
     data.consent = document.getElementById('lead-consent').checked;
     if (!isNew) data.followedUp = document.getElementById('lead-followed').checked;
@@ -698,7 +800,7 @@ async function openHandover(lead) {
   let shortened = false;
   try {
     const { qrSvg } = await import('./qr-code.js');
-    const encoded = encodeLeadQr(lead, show);
+    const encoded = encodeLeadQr(shareable(lead), show);
     shortened = encoded.shortened;
     svg = qrSvg(encoded.text, 'M');
   } catch {
@@ -730,7 +832,7 @@ async function receiveLead(decoded) {
     await selectShow(target.id);
   }
   toast(t('handover.received', { name: decoded.lead.capturedBy || t('merge.colleague') }));
-  openLeadEditor(null, { ...decoded.lead, showId: target.id });
+  openLeadEditor(null, { ...normalizeLead(decoded.lead, target.type), showId: target.id });
 }
 
 /* ---------- Scanner ---------- */
@@ -1146,8 +1248,12 @@ function leadsScreen() {
   if (state.leadFilter === 'hot') list = list.filter((l) => l.priority === 'hot');
   if (state.leadFilter === 'todo') list = list.filter((l) => !l.followedUp);
   if (q) {
-    list = list.filter((l) => [l.name, l.company, l.school, l.field, l.jobTitle, l.country, l.email, l.notes, l.capturedBy, l.badgeCode, ...(l.interests || [])]
-      .filter(Boolean).join(' ').toLowerCase().includes(q));
+    // Accents don't matter ("cesko" finds Česko); a country is found by its code or
+    // its name in either language, a tag by its name.
+    const fold = (v) => v.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+    const query = fold(q);
+    list = list.filter((l) => fold([l.name, l.company, l.school, l.field, l.jobTitle, countrySearchText(l.country), l.email, l.notes, l.capturedBy, l.badgeCode,
+      ...labels(l, 'interests'), ...labels(l, 'followups')].filter(Boolean).join(' ')).includes(query));
   }
   const searchInput = h('input', { type: 'search', placeholder: t('leads.search'), 'aria-label': t('leads.search'), value: state.search, enterkeyhint: 'search' });
   searchInput.addEventListener('input', () => {
@@ -1219,10 +1325,17 @@ function bars(items, empty) {
   })));
 }
 
+/** Count values; the same name in different capitals counts once (shown as first seen). */
 function tally(values) {
   const counts = new Map();
-  for (const v of values) if (v) counts.set(v, (counts.get(v) || 0) + 1);
-  return [...counts].sort((a, b) => b[1] - a[1]).map(([label, total]) => ({ label, total }));
+  for (const v of values) {
+    if (!v) continue;
+    const key = v.trim().toLowerCase().replace(/\s+/g, ' ');
+    const entry = counts.get(key) || { label: v.trim(), total: 0 };
+    entry.total++;
+    counts.set(key, entry);
+  }
+  return [...counts.values()].sort((a, b) => b.total - a.total);
 }
 
 function hourBuckets(leads) {
@@ -1263,10 +1376,10 @@ function reportScreen() {
       bars(hours, t('report.nothing'))),
     h('section', { class: 'section' },
       h('h2', { class: 'section-header', text: career ? t('report.interests.career') : t('report.interests.business') }),
-      bars(tally(leads.flatMap((l) => l.interests || [])), t('report.nothing'))),
+      bars(tally(leads.flatMap((l) => labels(l, 'interests'))), t('report.nothing'))),
     h('section', { class: 'section' },
       h('h2', { class: 'section-header', text: career ? t('report.schools') : t('report.countries') }),
-      bars(tally(leads.map((l) => (career ? l.school : l.country)?.trim())).slice(0, 12), t('report.nothing'))),
+      bars(tally(leads.map((l) => (career ? l.school : displayCountry(l.country, language()))?.trim())).slice(0, 12), t('report.nothing'))),
     people.length > 1
       ? h('section', { class: 'section' }, h('h2', { class: 'section-header', text: t('report.byPerson') }), bars(people, t('report.nothing')))
       : null,
@@ -1295,36 +1408,89 @@ function openOptionsPage(listKey) {
   });
 }
 
+/** The leads whose interests (or follow-ups) use a tag list, and which field holds them. */
+function leadsUsing(listKey) {
+  const key = listKey === 'followups' ? 'followups' : 'interests';
+  const leads = listKey === 'followups' ? state.leads : state.leads.filter((l) => interestList(showTypeOf(l)) === listKey);
+  return { key, leads };
+}
+
+async function saveLeads(changed) {
+  if (!changed.length) return;
+  await store.putMany(changed.map((value) => ({ store: 'leads', value })));
+  const byId = new Map(changed.map((l) => [l.id, l]));
+  state.leads = state.leads.map((l) => byId.get(l.id) || l);
+}
+
 function optionsPageContent(listKey, page) {
-  const list = options()[listKey];
-  const save = () => store.setSetting('options', options());
-  const rows = list.map((value, index) => {
+  const list = tagList(listKey);
+  const lang = language();
+  const rows = list.map((tag, index) => {
+    const name = tagName(tag, lang);
+    const label = h('button', { type: 'button', class: 'row-label rename', text: name, 'aria-label': t('options.rename', { value: name }) });
+    label.addEventListener('click', () => startRename(tag, label));
     const row = h('div', { class: 'row', 'data-index': String(index) },
       h('button', {
-        type: 'button', class: 'mini-button remove', 'aria-label': `${t('common.delete')} ${value}`,
-        onClick: () => collapse(row, async () => {
-          const at = list.indexOf(value);
-          if (at < 0) return;
-          list.splice(at, 1);
-          await save();
-          page.refresh();
-          toast(t('options.removed', { value }), {
-            label: t('common.undo'),
-            run: async () => { list.splice(Math.min(at, list.length), 0, value); await save(); page.refresh(); }
-          });
-        })
+        type: 'button', class: 'mini-button remove', 'aria-label': `${t('common.delete')} ${name}`,
+        onClick: () => collapse(row, () => removeTag(tag))
       }, icon('minusCircle')),
-      h('span', { class: 'row-label', text: value }),
-      h('span', { class: 'grip', role: 'img', 'aria-label': t('options.reorder', { value }) }, icon('grip')));
+      label,
+      h('span', { class: 'grip', role: 'img', 'aria-label': t('options.reorder', { value: name }) }, icon('grip')));
     return row;
   });
+
+  /** Tap a name to edit it in place. Renaming a tag renames it on every lead. */
+  function startRename(tag, label) {
+    const before = tagName(tag, lang);
+    const input = h('input', { type: 'text', class: 'rename-input', value: before, 'aria-label': t('options.rename', { value: before }), enterkeyhint: 'done', autocomplete: 'off', autocapitalize: 'sentences', spellcheck: 'false' });
+    label.replaceWith(input);
+    input.focus();
+    input.select();
+    let done = false;
+    const finish = async (keep) => {
+      if (done) return;
+      done = true;
+      const name = input.value.replace(/\s+/g, ' ').trim();
+      if (!keep || !name || name === before) { page.refresh(); return; }
+      const other = findTag(list, name);
+      if (other && other !== tag) { toast(t('options.exists')); page.refresh(); return; }
+      tag.name = name;
+      // Typing a built-in tag's own name back makes it switch language again.
+      if (!tag.id.startsWith('u.') && findTag([{ id: tag.id }], name)) delete tag.name;
+      await saveTags();
+      page.refresh();
+    };
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+      if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+    });
+    input.addEventListener('blur', () => finish(true));
+  }
+
+  async function removeTag(tag) {
+    const at = list.indexOf(tag);
+    if (at < 0) return;
+    const name = tagName(tag, lang);
+    // Leads that used it keep its name, so they still show it.
+    const { key, leads } = leadsUsing(listKey);
+    const entry = tagEntry(tag.id);
+    await saveLeads(leads.filter((l) => (l[key] || []).includes(entry)).map((l) => ({ ...l, tagNames: { ...(l.tagNames || {}), [tag.id]: name } })));
+    list.splice(at, 1);
+    await saveTags();
+    page.refresh();
+    toast(t('options.removed', { value: name }), {
+      label: t('common.undo'),
+      run: async () => { list.splice(Math.min(at, list.length), 0, tag); await saveTags(); page.refresh(); }
+    });
+  }
+
   const input = h('input', { type: 'text', placeholder: t('settings.options.add'), 'aria-label': t('settings.options.add'), enterkeyhint: 'done', autocomplete: 'off', autocapitalize: 'sentences' });
   const add = async () => {
-    const value = input.value.trim();
-    if (!value) return;
-    if (list.includes(value)) { input.value = ''; toast(t('options.exists')); return; }
-    list.push(value);
-    await save();
+    const name = input.value.replace(/\s+/g, ' ').trim();
+    if (!name) return;
+    if (findTag(list, name)) { input.value = ''; toast(t('options.exists')); return; }
+    list.push({ id: newTagId(), name });
+    await saveTags();
     page.refresh();
     const again = page.body.querySelector('input');
     if (again) again.focus();
@@ -1337,9 +1503,86 @@ function optionsPageContent(listKey, page) {
     h('button', { type: 'button', class: 'mini-button add', 'aria-label': t('common.add'), onClick: add }, icon('plus')),
     input));
   const group = h('div', { class: 'group reorder' }, rows);
-  enableReorder(group, list, async () => { await save(); page.refresh(); });
-  return [h('section', { class: 'section' }, group,
-    h('p', { class: 'section-footer', text: t('options.footer') }))];
+  enableReorder(group, list, async () => { await saveTags(); page.refresh(); });
+  return [
+    h('section', { class: 'section' }, group, h('p', { class: 'section-footer', text: t('options.footer') })),
+    section(null, [h('button', { type: 'button', class: 'row action', onClick: () => openMergeTags(listKey, page) },
+      icon('merge', 'row-chevron'), h('span', { class: 'row-label', text: t('tags.merge') }))], t('tags.merge.footer'))
+  ];
+}
+
+/**
+ * Merge tags that mean the same thing (for example the same interest added in two
+ * languages). Every lead using any of them ends up with the one name kept.
+ * Names on leads that aren't in the list (older text, colleagues' tags) can be merged too.
+ */
+function openMergeTags(listKey, page) {
+  const list = tagList(listKey);
+  const lang = language();
+  const { key, leads } = leadsUsing(listKey);
+  // Everything that can be merged: the list's tags, then other names found on leads.
+  const items = list.map((tag) => ({ id: `#${tag.id}`, label: tagName(tag, lang), entries: [tagEntry(tag.id)], tag }));
+  for (const lead of leads) {
+    for (const entry of lead[key] || []) {
+      if (isTagEntry(entry) && list.some((tag) => tag.id === entryId(entry))) continue;
+      const label = entryLabel(entry, list, lang, lead.tagNames);
+      const same = items.find((item) => !item.tag && sameName(item.label, label));
+      if (same) { if (!same.entries.includes(entry)) same.entries.push(entry); } else items.push({ id: `x:${items.length}`, label, entries: [entry] });
+    }
+  }
+  const uses = (item) => leads.filter((l) => (l[key] || []).some((e) => item.entries.includes(e))).length;
+  const picked = new Set();
+  const itemRow = (item) => {
+    const count = uses(item);
+    const row = h('button', { type: 'button', class: 'row', role: 'checkbox', 'aria-checked': 'false' },
+      h('span', { class: 'row-label' }, item.label, h('span', { class: 'row-sub', text: t('tags.merge.uses', { count }) })), icon('check', 'check'));
+    row.addEventListener('click', () => {
+      if (picked.has(item)) picked.delete(item); else picked.add(item);
+      row.setAttribute('aria-checked', String(picked.has(item)));
+    });
+    return row;
+  };
+  const inList = items.filter((item) => item.tag);
+  const others = items.filter((item) => !item.tag);
+  const content = [section(t('tags.merge.inList'), inList.map(itemRow), t('tags.merge.pick'))];
+  if (others.length) content.push(section(t('tags.merge.others'), others.map(itemRow), t('tags.merge.others.footer')));
+
+  const sheet = openSheet({
+    title: t('tags.merge'),
+    confirmLabel: t('tags.merge.confirm'),
+    content,
+    onConfirm: async () => {
+      if (picked.size < 2) { toast(t('tags.merge.min')); return; }
+      const chosen = [...picked];
+      const keep = await actionSheet({ message: t('tags.merge.keep'), actions: chosen.map((item) => ({ label: item.label, value: item })) });
+      if (!keep) return;
+      // The tag that stays: the one picked, or (if a plain name was picked) the first
+      // tag among those merged, renamed to that name.
+      const survivor = keep.tag || chosen.find((item) => item.tag)?.tag || null;
+      if (survivor && !keep.tag) survivor.name = keep.label;
+      const target = survivor ? tagEntry(survivor.id) : keep.entries[0];
+      const merging = new Set(chosen.flatMap((item) => item.entries));
+      const changed = [];
+      for (const lead of leads) {
+        const entries = lead[key] || [];
+        if (!entries.some((e) => merging.has(e))) continue;
+        const next = [];
+        for (const e of entries) {
+          const value = merging.has(e) ? target : e;
+          if (!next.includes(value)) next.push(value);
+        }
+        changed.push({ ...lead, [key]: next });
+      }
+      await saveLeads(changed);
+      for (const item of chosen) {
+        if (item.tag && item.tag !== survivor) list.splice(list.indexOf(item.tag), 1);
+      }
+      await saveTags();
+      sheet.close();
+      page.refresh();
+      toast(t('tags.merge.done', { name: survivor ? tagName(survivor, lang) : keep.label, count: changed.length }));
+    }
+  });
 }
 
 /** Drag the grip of a row to move it, as in iPhone edit mode. */
@@ -1473,7 +1716,7 @@ function settingsScreen() {
     section(null, [navRow({ tile: ['globe', 'blue'], label: t('settings.language'), value: languageLabel(), onClick: openLanguagePage })]),
     section(t('settings.shows'), showRows),
     section(t('settings.lists'), Object.entries(OPTION_LISTS).map(([key, def]) => navRow({
-      tile: def.tile, label: t(def.title), value: String(options()[key].length), onClick: () => openOptionsPage(key)
+      tile: def.tile, label: t(def.title), value: String(tagList(key).length), onClick: () => openOptionsPage(key)
     }))),
     section(t('settings.data'), [
       tileRow(['backup', 'grey'], t('settings.backup'), backupAll),
@@ -1512,7 +1755,7 @@ async function sendToColleague() {
     prepared = null;
     sendButton.disabled = true;
     const photos = includePhotos ? await encodePhotos(photoIds) : [];
-    const file = buildShowFile({ show, leads: includePhotos ? leads : leads.map((l) => ({ ...l, photoId: null })), photos, sentBy: me() });
+    const file = buildShowFile({ show, leads: leads.map((l) => ({ ...shareable(l), photoId: includePhotos ? l.photoId : null })), photos, sentBy: me() });
     prepared = {
       blob: new Blob([JSON.stringify(file)], { type: 'application/json' }),
       name: `LeadLog-${fileSafe(show.name)}-${fileSafe(me())}.json`
@@ -1558,6 +1801,8 @@ async function mergeFromFile(file) {
   const writes = [];
   if (plan.isNewShow) writes.push({ store: 'shows', value: plan.target });
   const photos = new Map(incoming.photos.map((p) => [p.id, p]));
+  // The colleague's tags and countries are matched to this phone's.
+  plan.add = plan.add.map((lead) => normalizeLead(lead, plan.target.type));
   for (const lead of plan.add) {
     const photo = lead.photoId && photos.get(lead.photoId);
     if (photo) {
@@ -1580,21 +1825,25 @@ async function mergeFromFile(file) {
 /** The badge code is exported only when the badge held an ID rather than contact details. */
 const badgeId = (lead) => (lead.badgeCode && !lead.badgeHasDetails ? lead.badgeCode : '');
 
+/** Exports are always in English, whatever language the app is in. */
+const en = (key, vars) => t(key, vars, 'en');
+const exportTime = (iso) => { const d = new Date(iso); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+
 function leadTable(show, leads) {
-  const yes = (b) => (b ? t('export.yes') : t('export.no'));
+  const yes = (b) => (b ? en('export.yes') : en('export.no'));
   const career = show.type === 'career';
   const columns = career
     ? [['export.date', 11], ['export.time', 7], ['lead.name', 22], ['lead.school', 24], ['lead.field', 20], ['lead.year', 12], ['lead.email', 26], ['lead.phone', 16], ['lead.linkedin', 28], ['lead.interests.career', 28], ['lead.followups', 26], ['lead.priority', 9], ['lead.notes', 40], ['lead.consent', 12], ['lead.followedUp', 11], ['export.capturedBy', 20], ['lead.badge', 20]]
     : [['export.date', 11], ['export.time', 7], ['lead.name', 22], ['lead.company', 24], ['lead.jobTitle', 20], ['lead.country', 14], ['lead.email', 26], ['lead.phone', 16], ['lead.interests.business', 28], ['lead.followups', 26], ['lead.priority', 9], ['lead.notes', 40], ['lead.consent', 12], ['lead.followedUp', 11], ['export.capturedBy', 20], ['lead.badge', 20]];
   const rows = leads.slice().reverse().map((l) => {
-    const common = [dayKey(l.createdAt), fmtTime(l.createdAt), l.name || ''];
-    const priority = t(`lead.priority.${l.priority || 'warm'}`);
-    const tail = [(l.interests || []).join(', '), (l.followups || []).join(', '), priority, l.notes || '', yes(l.consent), yes(l.followedUp), l.capturedBy || '', badgeId(l)];
+    const common = [dayKey(l.createdAt), exportTime(l.createdAt), l.name || ''];
+    const priority = en(`lead.priority.${l.priority || 'warm'}`);
+    const tail = [labels(l, 'interests', 'en').join(', '), labels(l, 'followups', 'en').join(', '), priority, l.notes || '', yes(l.consent), yes(l.followedUp), l.capturedBy || '', badgeId(l)];
     return career
       ? [...common, l.school || '', l.field || '', l.year || '', l.email || '', l.phone || '', l.linkedin || '', ...tail]
-      : [...common, l.company || '', l.jobTitle || '', l.country || '', l.email || '', l.phone || '', ...tail];
+      : [...common, l.company || '', l.jobTitle || '', displayCountry(l.country, 'en'), l.email || '', l.phone || '', ...tail];
   });
-  return { header: columns.map(([key]) => t(key)), widths: columns.map(([, w]) => w), rows };
+  return { header: columns.map(([key]) => en(key)), widths: columns.map(([, w]) => w), rows };
 }
 
 /* Mailchimp: only people who may be contacted and have an email; name split into first and last. */
@@ -1634,8 +1883,8 @@ async function exportShow(format) {
   }
   const hours = hourBuckets(showLeads()).map((b) => [b.sort.replace(/ (\d\d)$/, ' $1:00'), b.leads]);
   const blob = buildXlsx([
-    { name: t('export.sheet.leads'), rows: [header, ...rows], widths },
-    { name: t('export.sheet.hours'), rows: [[t('export.hour'), t('report.leads')], ...hours], widths: [18, 10] }
+    { name: en('export.sheet.leads'), rows: [header, ...rows], widths },
+    { name: en('export.sheet.hours'), rows: [[en('export.hour'), en('report.leads')], ...hours], widths: [18, 10] }
   ]);
   await deliverFile(blob, `${name}.xlsx`);
 }

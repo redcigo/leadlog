@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const VERSION = '1.4.0';
+const VERSION = '1.5.0';
 const CACHE = `leadlog-${VERSION}`;
 // Business card reading (about 43 MB) is kept in its own cache, filled the first
 // time it is used, so app updates don't download it again.
@@ -32,6 +32,8 @@ const FILES = [
   './js/card-reader.js',
   './js/ocr-worker.js',
   './js/card-parser.js',
+  './js/tags.js',
+  './js/countries.js',
   './vendor/jsqr.js',
   './vendor/qrcode.mjs',
   './icons/icon-192.png',

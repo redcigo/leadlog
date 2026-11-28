@@ -20,9 +20,10 @@ A small web app for exhibitions and career fairs: capture leads, scan badge QR c
 - Business card reading: photograph a card and the form fills itself in (name, company, job title, email, phone, country). Text recognition runs on the phone, offline; nothing is sent anywhere.
 - Optional photo per lead (business card, CV).
 - Report with leads by hour, interests, countries or schools, and who captured them.
-- Export to Excel (.xlsx) or CSV through the share sheet, plus a Mailchimp CSV (first name, last name, company, email; only leads who agreed to be contacted).
+- Export to Excel (.xlsx) or CSV through the share sheet, always in English, plus a Mailchimp CSV (first name, last name, company, email; only leads who agreed to be contacted).
 - Full backup and restore as a JSON file.
-- Option lists (interests, follow-up actions) can be reordered by dragging.
+- Interests and follow-up actions are tags: built-in tags are the same on every phone, so colleagues' leads match. Tags can be added, renamed (leads follow), reordered, removed and merged.
+- Countries are saved as codes, so any spelling or language (CZ, Czechia, Česko, Czech Republic) counts as one country. Suggestions appear while typing.
 - English and Czech. Light and dark mode follow the system setting. Motion follows the Reduce Motion setting.
 
 ## Install on iPhone
@@ -63,6 +64,8 @@ js/roster.js            Reads the organiser's lead list (CSV, .xlsx)
 js/card-reader.js       Business card text recognition (starts ocr-worker.js)
 js/ocr-worker.js        PaddleOCR detection and recognition, run with ONNX Runtime
 js/card-parser.js       Sorts business card text into lead fields
+js/tags.js              Interest and follow-up tags (built-in list, matching)
+js/countries.js         Country names, codes and suggestions
 js/export.js            Excel and CSV files, sharing
 js/icons.js             Interface icons
 js/illustrations.js     Line illustrations

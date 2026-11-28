@@ -481,15 +481,19 @@ export function switchRow(id, label, checked) {
 }
 
 /** Rows with a check mark that toggle membership in a Set. */
-export function checklist(options, selected, onChange) {
-  const all = [...options];
-  for (const value of selected) if (!all.includes(value)) all.push(value);
-  return all.map((option) => {
-    const row = h('button', { type: 'button', class: 'row', role: 'checkbox', 'aria-checked': String(selected.has(option)) },
-      h('span', { class: 'row-label', text: option }), icon('check', 'check'));
+/**
+ * Rows to tick. Items are {value, label}; values in `selected` that aren't
+ * among the items are shown too (labelled by `labelFor`), so nothing is hidden.
+ */
+export function checklist(items, selected, onChange, labelFor = (value) => value) {
+  const all = items.map((item) => (typeof item === 'string' ? { value: item, label: item } : item));
+  for (const value of selected) if (!all.some((item) => item.value === value)) all.push({ value, label: labelFor(value) });
+  return all.map(({ value, label }) => {
+    const row = h('button', { type: 'button', class: 'row', role: 'checkbox', 'aria-checked': String(selected.has(value)) },
+      h('span', { class: 'row-label', text: label }), icon('check', 'check'));
     row.addEventListener('click', () => {
-      if (selected.has(option)) selected.delete(option); else selected.add(option);
-      row.setAttribute('aria-checked', String(selected.has(option)));
+      if (selected.has(value)) selected.delete(value); else selected.add(value);
+      row.setAttribute('aria-checked', String(selected.has(value)));
       if (onChange) onChange();
     });
     return row;

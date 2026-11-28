@@ -1174,3 +1174,43 @@ body.receded .page.in { transform: scale(0.94); filter: brightness(0.92); }
 .mini-button svg { width: 24px; height: 24px; }
 .mini-button.remove { color: var(--red); }
 .mini-button.add { color: var(--green); }
+
+/* Tag names: tap to rename in place. */
+.row .row-label.rename {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: left;
+}
+.row .rename-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  outline: none;
+  padding: 0;
+  font-size: 17px;
+  color: var(--tint);
+  caret-color: var(--tint);
+}
+
+/* Country suggestions, shown under the field while typing. */
+.suggest[hidden] { display: none; }
+.suggest > .row::before, .suggest + .row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 18px;
+  right: 0;
+  border-top: 0.5px solid var(--separator);
+}
+.suggest-row { color: var(--label-2); animation: suggestIn 0.2s var(--ease-out) both; }
+.suggest-row .suggest-pad { flex: 0 0 38%; }
+.suggest-row.active { color: var(--tint); background: var(--tint-soft); font-weight: 600; }
+.suggest-row:nth-child(2) { animation-delay: 0.02s; }
+.suggest-row:nth-child(3) { animation-delay: 0.04s; }
+.suggest-row:nth-child(4) { animation-delay: 0.06s; }
+@keyframes suggestIn { from { opacity: 0; transform: translateY(-4px); } }

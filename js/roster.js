@@ -6,6 +6,8 @@
  * Only the columns LeadLog uses are kept.
  */
 
+import { countryValue } from './countries.js';
+
 /* ---------- Reading files ---------- */
 
 /** @returns {Promise<string[][]>} rows of cell text */
@@ -236,7 +238,10 @@ export function fillFromEntry(lead, entry, career) {
   const updated = { ...lead };
   let changed = false;
   for (const [leadKey, entryKey] of Object.entries(map)) {
-    if (!updated[leadKey] && entry[entryKey]) { updated[leadKey] = entry[entryKey]; changed = true; }
+    if (!updated[leadKey] && entry[entryKey]) {
+      updated[leadKey] = leadKey === 'country' ? countryValue(entry[entryKey]) : entry[entryKey];
+      changed = true;
+    }
   }
   if (!changed) return null;
   updated.matchedFromList = true;

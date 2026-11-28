@@ -106,6 +106,7 @@ export function encodeLeadQr(lead, show) {
   for (const [key, short] of Object.entries(SHORT)) if (lead[key]) payload[short] = lead[key];
   if (lead.interests && lead.interests.length) payload.in = lead.interests;
   if (lead.followups && lead.followups.length) payload.fu = lead.followups;
+  if (lead.tagNames && Object.keys(lead.tagNames).length) payload.tn = lead.tagNames;
   if (lead.consent) payload.cn = 1;
   if (lead.badgeCode && !lead.badgeHasDetails) payload.gi = 1;
   const bytes = (p) => new TextEncoder().encode(LEAD_QR_PREFIX + JSON.stringify(p)).length;
@@ -129,6 +130,9 @@ export function decodeLeadQr(text) {
   for (const [short, key] of Object.entries(LONG)) if (typeof payload[short] === 'string') lead[key] = payload[short].slice(0, 4000);
   lead.interests = Array.isArray(payload.in) ? payload.in.filter((v) => typeof v === 'string') : [];
   lead.followups = Array.isArray(payload.fu) ? payload.fu.filter((v) => typeof v === 'string') : [];
+  if (payload.tn && typeof payload.tn === 'object' && !Array.isArray(payload.tn)) {
+    lead.tagNames = Object.fromEntries(Object.entries(payload.tn).filter(([k, v]) => typeof k === 'string' && typeof v === 'string').map(([k, v]) => [k, v.slice(0, 200)]));
+  }
   lead.consent = payload.cn === 1;
   if (lead.badgeCode) lead.badgeHasDetails = payload.gi !== 1;
   if (!['hot', 'warm', 'cold'].includes(lead.priority)) lead.priority = 'warm';

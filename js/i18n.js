@@ -47,6 +47,7 @@ const STRINGS = {
     'lead.company': 'Company',
     'lead.jobTitle': 'Job title',
     'lead.country': 'Country',
+    'lead.country.suggestions': 'Countries',
     'lead.email': 'Email',
     'lead.phone': 'Phone',
     'lead.school': 'School',
@@ -140,7 +141,7 @@ const STRINGS = {
     'settings.options.business': 'Trade show interests',
     'settings.options.career': 'Career fair: looking for',
     'settings.options.followups': 'Follow-up actions',
-    'settings.options.add': 'Add option',
+    'settings.options.add': 'Add tag',
     'settings.data': 'Data',
     'settings.backup': 'Back Up All Data',
     'settings.restore': 'Restore from Backup',
@@ -235,8 +236,20 @@ const STRINGS = {
     'settings.language.footer': 'Automatic follows the phone’s language.',
     'settings.lists': 'Lists',
     'settings.leadCount': 'Leads: {count}',
-    'options.footer': 'Drag ≡ to change the order. Leads show the options in this order. Changes apply to new and edited leads.',
-    'options.exists': 'That option is already in the list',
+    'options.footer': 'Tap a name to rename it; leads that have it change too. Drag ≡ to change the order.',
+    'options.rename': 'Rename {value}',
+    'tags.merge': 'Merge Tags',
+    'tags.merge.footer': 'Combine tags that mean the same thing, for example one added in two languages.',
+    'tags.merge.inList': 'In the list',
+    'tags.merge.pick': 'Pick two or more, then choose the name to keep.',
+    'tags.merge.others': 'On leads, not in the list',
+    'tags.merge.others.footer': 'Names from older versions, removed tags and colleagues’ leads.',
+    'tags.merge.uses': 'Leads: {count}',
+    'tags.merge.confirm': 'Merge',
+    'tags.merge.min': 'Pick at least two to merge',
+    'tags.merge.keep': 'Keep which name?',
+    'tags.merge.done': 'Merged into “{name}”. Leads updated: {count}',
+    'options.exists': 'That tag is already in the list',
     'options.removed': 'Removed “{value}”',
     'options.reorder': 'Move {value}',
     'send.title': 'Send to Colleague',
@@ -325,6 +338,7 @@ const STRINGS = {
     'lead.company': 'Firma',
     'lead.jobTitle': 'Pozice',
     'lead.country': 'Země',
+    'lead.country.suggestions': 'Země',
     'lead.email': 'E-mail',
     'lead.phone': 'Telefon',
     'lead.school': 'Škola',
@@ -418,7 +432,7 @@ const STRINGS = {
     'settings.options.business': 'Veletrh: zájem o',
     'settings.options.career': 'Pracovní veletrh: hledá',
     'settings.options.followups': 'Další kroky',
-    'settings.options.add': 'Přidat možnost',
+    'settings.options.add': 'Přidat štítek',
     'settings.data': 'Data',
     'settings.backup': 'Zálohovat vše',
     'settings.restore': 'Obnovit ze zálohy',
@@ -513,8 +527,20 @@ const STRINGS = {
     'settings.language.footer': 'Automaticky podle jazyka telefonu.',
     'settings.lists': 'Seznamy',
     'settings.leadCount': 'Kontakty: {count}',
-    'options.footer': 'Pořadí změníte přetažením ≡. V tomto pořadí se možnosti zobrazí u kontaktu. Změny platí pro nové a upravené kontakty.',
-    'options.exists': 'Tato možnost už v seznamu je',
+    'options.footer': 'Klepnutím na název ho přejmenujete; změní se i u kontaktů, které ho mají. Pořadí změníte přetažením ≡.',
+    'options.rename': 'Přejmenovat {value}',
+    'tags.merge': 'Sloučit štítky',
+    'tags.merge.footer': 'Spojí štítky, které znamenají totéž, například jeden přidaný ve dvou jazycích.',
+    'tags.merge.inList': 'V seznamu',
+    'tags.merge.pick': 'Vyberte dva nebo více a pak název, který zůstane.',
+    'tags.merge.others': 'U kontaktů, mimo seznam',
+    'tags.merge.others.footer': 'Názvy ze starších verzí, odstraněné štítky a kontakty od kolegů.',
+    'tags.merge.uses': 'Kontakty: {count}',
+    'tags.merge.confirm': 'Sloučit',
+    'tags.merge.min': 'Vyberte aspoň dva ke sloučení',
+    'tags.merge.keep': 'Který název ponechat?',
+    'tags.merge.done': 'Sloučeno do „{name}“. Upravené kontakty: {count}',
+    'options.exists': 'Tento štítek už v seznamu je',
     'options.removed': 'Odstraněno „{value}“',
     'options.reorder': 'Přesunout {value}',
     'send.title': 'Poslat kolegovi',
@@ -587,9 +613,9 @@ export function language() {
   return current;
 }
 
-/** Translate a key, filling {placeholders}. Falls back to English, then to the key. */
-export function t(key, vars) {
-  const table = STRINGS[current] || STRINGS.en;
+/** Translate a key, filling {placeholders}. Falls back to English, then to the key. Exports pass lang 'en'. */
+export function t(key, vars, lang = current) {
+  const table = STRINGS[lang] || STRINGS.en;
   let text = table[key] ?? STRINGS.en[key] ?? key;
   if (vars) {
     for (const [k, v] of Object.entries(vars)) text = text.split(`{${k}}`).join(String(v));
