@@ -8,7 +8,7 @@ A small web app for exhibitions and career fairs: capture leads, scan badge QR c
 - The app makes no requests to other websites. A Content Security Policy in `index.html` blocks connections to anything except the app's own files.
 - No analytics, tracking, fonts or scripts are loaded from third parties.
 - Data leaves the device only when you choose to: an export, a backup, a show file sent to a colleague, or a lead shown as a QR code.
-- The camera is used only to read QR codes. Frames are decoded on the device and never stored.
+- The camera reads QR codes and photographs business cards. QR frames are decoded on the device and never stored; card and lead photos are saved only on the device, with the lead.
 
 ## Features
 
@@ -18,7 +18,7 @@ A small web app for exhibitions and career fairs: capture leads, scan badge QR c
 - Each lead records who captured it.
 - Colleagues: send a show's leads as a file (AirDrop, Quick Share, email) and merge it on the other phone, skipping duplicates; or hand over a single lead as a QR code, offline.
 - Business card reading: photograph a card and the form fills itself in (name, company, job title, email, phone, country). Text recognition runs on the phone, offline; nothing is sent anywhere.
-- Optional photo per lead (business card, CV).
+- Up to 10 photos per lead (business card, products, the stand).
 - Report with leads by hour, interests, countries or schools, and who captured them.
 - Export to Excel (.xlsx) or CSV through the share sheet, always in English, plus a Mailchimp CSV (first name, last name, company, email; only leads who agreed to be contacted).
 - Full backup and restore as a JSON file.
@@ -42,7 +42,7 @@ On Android, open the site in Chrome, tap ⋮, then Add to Home screen (or Instal
 
 ## Updating
 
-Change the files, then increase `VERSION` in `sw.js` and `APP_VERSION` in `js/app.js`. Installed copies show an "Update" prompt the next time they open online. Saved leads are not affected by updates.
+Change the files, increase `VERSION` in `sw.js` and `APP_VERSION` in `js/app.js`, and add the version to `js/whats-new.js`. Installed copies check for updates when opened, when brought back and every 30 minutes, and offer the update in the middle of the screen once nothing else is going on. Set `REQUIRED` in `sw.js` to `true` for an update that can't be postponed. Saved leads are not affected by updates.
 
 ## Project structure
 
@@ -66,6 +66,7 @@ js/ocr-worker.js        PaddleOCR detection and recognition, run with ONNX Runti
 js/card-parser.js       Sorts business card text into lead fields
 js/tags.js              Interest and follow-up tags (built-in list, matching)
 js/countries.js         Country names, codes and suggestions
+js/whats-new.js         What's New and Version History text
 js/export.js            Excel and CSV files, sharing
 js/icons.js             Interface icons
 js/illustrations.js     Line illustrations

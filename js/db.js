@@ -93,7 +93,7 @@ export async function removeShow(showId) {
     const show = await done(tx.objectStore('shows').get(showId));
     const leads = await done(tx.objectStore('leads').index('showId').getAll(showId));
     for (const lead of leads) {
-      if (lead.photoId) tx.objectStore('photos').delete(lead.photoId);
+      for (const id of [...(lead.photoIds || []), lead.photoId].filter(Boolean)) tx.objectStore('photos').delete(id);
       tx.objectStore('leads').delete(lead.id);
     }
     if (show && show.logoId) tx.objectStore('photos').delete(show.logoId);

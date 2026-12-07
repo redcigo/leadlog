@@ -13,8 +13,9 @@ import { CameraScanner, decodeImageFile, compressPhoto, cameraPermission } from 
 import { buildXlsx, buildCsv, shareFile, fileSafe } from './export.js';
 import {
   h, append, installMotion, animate, collapse, countUp, reducedMotion, toast, hud, actionSheet, openSheet,
-  pushPage, popAllPages, section, fieldRow, navRow, switchRow, checklist, segmented, EASE_IOS
+  pushPage, popAllPages, section, fieldRow, navRow, switchRow, checklist, segmented, alertDialog, EASE_IOS
 } from './ui.js';
+import { RELEASES } from './whats-new.js';
 import { buildShowFile, readShowFile, planMerge, encodeLeadQr, decodeLeadQr, sameShow, LEAD_QR_PREFIX } from './sharing.js';
 import { readTable, detectColumns, buildEntries, findEntry, fillFromEntry } from './roster.js';
 import {
@@ -23,10 +24,14 @@ import {
 } from './tags.js';
 import { countryValue, displayCountry, countrySearchText, suggestCountries } from './countries.js';
 
-export const APP_VERSION = '1.5.1';
+export const APP_VERSION = '1.6.0';
 
-/** Leads saved with tags and country codes (1.5.0). Older leads are converted when the app starts. */
-const LEAD_SCHEMA = 2;
+/** Leads saved with tags and country codes (1.5.0) and several photos (1.6.0). Older leads are converted when the app starts. */
+const LEAD_SCHEMA = 3;
+const MAX_PHOTOS = 10;
+
+/** A lead's photo ids (older leads had a single photoId). */
+const photoIdsOf = (lead) => (Array.isArray(lead.photoIds) ? lead.photoIds : (lead.photoId ? [lead.photoId] : []));
 
 /** Pause on the green "found" frame before the lead form opens. */
 const SCAN_CONFIRM_MS = 700;
@@ -98,6 +103,7 @@ async function loadAll() {
   state.settings.cameraAllowed = Boolean(map.cameraAllowed);
   state.settings.scanMode = map.scanMode || 'badge';
   state.settings.readerReady = map.readerReady || '';
+  state.settings.seenVersion = map.seenVersion || '';
   // 1.5.0: the old option lists are replaced by the built-in tags (once).
   const seeded = seedTags(map.tags || null, map.tagsSeeded);
   state.settings.tags = seeded.tags;
@@ -136,6 +142,12 @@ function normalizeLead(lead, showType) {
   };
   if (out.country) out.country = countryValue(out.country);
   delete out.tagNames;
+  // One photo (before 1.6.0) becomes the first of a list; it was usually the business card.
+  if (!Array.isArray(out.photoIds)) {
+    out.photoIds = out.photoId ? [out.photoId] : [];
+    out.cardPhotoId = out.photoId || null;
+  }
+  delete out.photoId;
   return out;
 }
 
@@ -213,12 +225,23 @@ async function encodePhotos(ids) {
 
 /** Share a file; if the browser wants a fresh tap first, offer one in a toast. */
 async function deliverFile(blob, filename) {
-  const result = await shareFile(blob, filename);
+  const result = await whileBusy(() => shareFile(blob, filename));
   if (result === 'blocked') toast(t('share.ready'), { label: t('share.share'), run: () => shareFile(blob, filename) });
   return result;
 }
 
 /** A hidden file input. onFile receives the chosen file. */
+/** A hidden file picker that lets several files be chosen at once. */
+function filesInput(accept, onFiles) {
+  const input = h('input', { type: 'file', accept, multiple: true, class: 'visually-hidden', tabindex: '-1', 'aria-hidden': 'true' });
+  input.addEventListener('change', () => {
+    const files = [...(input.files || [])];
+    input.value = '';
+    if (files.length) onFiles(files);
+  });
+  return input;
+}
+
 function fileInput(accept, onFile, capture) {
   const input = h('input', { type: 'file', accept, capture, class: 'visually-hidden', tabindex: '-1', 'aria-hidden': 'true' });
   input.addEventListener('change', () => {
@@ -275,7 +298,9 @@ function showWelcome() {
       state.settings.userName = name;
       state.settings.company = values.company.trim();
       state.settings.language = lang;
-      await Promise.all([store.setSetting('userName', name), store.setSetting('company', state.settings.company), store.setSetting('language', lang)]);
+      // A new install has nothing to catch up on in What's New.
+      state.settings.seenVersion = APP_VERSION;
+      await Promise.all([store.setSetting('userName', name), store.setSetting('company', state.settings.company), store.setSetting('language', lang), store.setSetting('seenVersion', APP_VERSION)]);
       // Leads saved before names existed (version 1.0) were all captured on this phone.
       const unnamed = state.leads.filter((l) => !l.capturedBy).map((l) => ({ ...l, capturedBy: name }));
       if (unnamed.length) {
@@ -546,9 +571,11 @@ function openLeadEditor(lead, prefill, extras = {}) {
   const interests = new Set(data.interests || []);
   const followups = new Set(data.followups || []);
   let priority = data.priority || 'warm';
-  let photoId = data.photoId || null;
-  let newPhotoBlob = extras.photoBlob || null;
-  let removePhoto = false;
+  // Photos: up to MAX_PHOTOS. A business card photo, if any, comes first and is
+  // the one "Fill In from Business Card" reads.
+  const photos = photoIdsOf(data).map((id) => ({ id, card: id === (data.cardPhotoId ?? data.photoId) }));
+  if (extras.photoBlob) photos.unshift({ blob: extras.photoBlob, card: true });
+  const removedPhotos = [];
   let dirty = Boolean(prefill);
   const markDirty = () => { dirty = true; };
 
@@ -573,31 +600,47 @@ function openLeadEditor(lead, prefill, extras = {}) {
 
   const errorEl = h('p', { class: 'error', role: 'alert', hidden: true });
   const photoRowHost = h('div');
-  const onPhoto = async (file) => {
-    try {
-      newPhotoBlob = await compressPhoto(file);
-      removePhoto = false;
-      markDirty();
-      renderPhoto();
-      return true;
-    } catch {
-      toast(t('photo.unreadable'));
-      return false;
+  const photoSrc = async (p) => (p.blob ? (p.url ||= URL.createObjectURL(p.blob)) : photoUrl(p.id));
+  const cardPhoto = () => photos.find((p) => p.card) || photos[0] || null;
+  /** Add photos (shrunk to save space); a business card photo goes first. */
+  const addPhotos = async (files, card = false) => {
+    let added = 0;
+    for (const file of files) {
+      if (photos.length >= MAX_PHOTOS) { toast(t('photos.limit', { max: MAX_PHOTOS })); break; }
+      try {
+        const entry = { blob: await compressPhoto(file), card };
+        if (card) { for (const p of photos) p.card = false; photos.unshift(entry); } else photos.push(entry);
+        added++;
+      } catch {
+        toast(t('photo.unreadable'));
+      }
     }
+    if (added) { markDirty(); renderPhoto(); }
+    return added > 0;
   };
-  const photoInput = fileInput('image/*', onPhoto);
+  const removePhotoEntry = (p) => {
+    const at = photos.indexOf(p);
+    if (at < 0) return;
+    photos.splice(at, 1);
+    if (p.id) removedPhotos.push(p.id);
+    if (p.url) URL.revokeObjectURL(p.url);
+    markDirty();
+    renderPhoto();
+  };
+  const photoInput = filesInput('image/*', (files) => addPhotos(files));
   // After an ID-only badge: photograph the card, then read it.
   const cardInput = fileInput('image/*', async (file) => {
-    if (!(await onPhoto(file))) return;
+    if (!(await addPhotos([file], true))) return;
     if (callout) collapse(callout, () => callout.remove());
     fillFromCard();
   }, 'environment');
 
-  /** Read the lead's photo as a business card and fill in fields that are still empty. */
+  /** Read the business card photo and fill in fields that are still empty. */
   let reading = false;
   async function fillFromCard() {
     if (reading) return;
-    const blob = newPhotoBlob || (photoId && !removePhoto ? (await store.get('photos', photoId))?.blob : null);
+    const card = cardPhoto();
+    const blob = card && (card.blob || (await store.get('photos', card.id))?.blob);
     if (!blob) return;
     reading = true;
     renderPhoto();
@@ -623,27 +666,27 @@ function openLeadEditor(lead, prefill, extras = {}) {
     }
   }
 
-  async function renderPhoto() {
-    photoRowHost.textContent = '';
-    let url = null;
-    if (newPhotoBlob) url = URL.createObjectURL(newPhotoBlob);
-    else if (photoId && !removePhoto) url = await photoUrl(photoId);
+  function renderPhoto() {
     const rows = [];
-    if (url) {
-      rows.push(h('button', { type: 'button', class: 'row', onClick: () => viewPhoto(url) },
-        h('img', { class: 'photo-thumb', src: url, alt: '' }),
-        h('span', { class: 'row-label', text: t('lead.photo') }),
-        icon('chevronRight', 'row-chevron')));
+    if (photos.length) {
+      const strip = h('div', { class: 'photo-strip', role: 'list' }, photos.map((p, i) => {
+        const img = h('img', { alt: '' });
+        photoSrc(p).then((url) => { if (url) img.src = url; });
+        const label = p.card ? t('photos.card') : t('photos.photo', { n: i + 1 });
+        return h('button', {
+          type: 'button', class: 'photo-tile', role: 'listitem', 'aria-label': label,
+          onClick: async () => viewPhoto(await photoSrc(p), { label, onDelete: () => removePhotoEntry(p) })
+        }, img, p.card ? h('span', { class: 'photo-badge', 'aria-hidden': 'true' }, icon('scanText')) : null);
+      }));
+      rows.push(h('div', { class: 'row photo-row' }, strip));
       rows.push(h('button', { type: 'button', class: 'row action', disabled: reading, onClick: fillFromCard },
         icon('scanText', 'row-chevron'), h('span', { class: 'row-label', text: reading ? t('card.reading') : t('card.fill') })));
-      rows.push(h('button', { type: 'button', class: 'row action', text: t('lead.photo.replace'), onClick: () => photoInput.click() }));
-      rows.push(h('button', { type: 'button', class: 'row destructive-text', text: t('lead.photo.remove'), onClick: () => { newPhotoBlob = null; removePhoto = true; markDirty(); renderPhoto(); } }));
-    } else {
+    }
+    if (photos.length < MAX_PHOTOS) {
       rows.push(h('button', { type: 'button', class: 'row action', onClick: () => photoInput.click() },
         icon('camera', 'row-chevron'), h('span', { class: 'row-label', text: t('lead.photo.add') })));
     }
-    photoRowHost.textContent = '';
-    photoRowHost.append(section(t('lead.photo'), rows, t('lead.photo.footer')));
+    photoRowHost.replaceChildren(section(t('lead.photos'), rows, t('lead.photos.footer', { count: photos.length, max: MAX_PHOTOS })));
   }
 
   const content = [];
@@ -655,7 +698,7 @@ function openLeadEditor(lead, prefill, extras = {}) {
     callout = h('div', { class: 'callout' }, iconTile('scanText', 'brand'),
       h('h3', { text: t('card.read.title') }), h('p', { text: t('card.read.body') }));
     content.push(callout);
-  } else if (isNew && data.badgeCode && !data.badgeHasDetails && !photoId) {
+  } else if (isNew && data.badgeCode && !data.badgeHasDetails && !photos.length) {
     callout = data.matchedFromList
       ? h('div', { class: 'callout' }, iconTile('listImport', 'brand'),
         h('h3', { text: t('lead.matched.title') }), h('p', { text: t('lead.matched.body') }))
@@ -723,7 +766,7 @@ function openLeadEditor(lead, prefill, extras = {}) {
         const ok = await actionSheet({ message: t('lead.delete.confirm'), actions: [{ label: t('lead.delete'), destructive: true, value: true }] });
         if (!ok) return;
         await store.remove('leads', data.id);
-        if (data.photoId) { await store.remove('photos', data.photoId); forgetPhoto(data.photoId); }
+        for (const id of photoIdsOf(data)) { await store.remove('photos', id); forgetPhoto(id); }
         state.leads = state.leads.filter((l) => l.id !== data.id);
         sheet.close();
         toast(t('lead.deleted'));
@@ -766,16 +809,15 @@ function openLeadEditor(lead, prefill, extras = {}) {
     if (!data.capturedBy) data.capturedBy = me();
 
     const writes = [];
-    if (newPhotoBlob) {
-      if (photoId) { await store.remove('photos', photoId); forgetPhoto(photoId); }
-      photoId = store.newId();
-      writes.push({ store: 'photos', value: { id: photoId, blob: newPhotoBlob } });
-    } else if (removePhoto && photoId) {
-      await store.remove('photos', photoId);
-      forgetPhoto(photoId);
-      photoId = null;
+    for (const p of photos) {
+      if (p.id) continue;
+      p.id = store.newId();
+      writes.push({ store: 'photos', value: { id: p.id, blob: p.blob } });
     }
-    data.photoId = photoId;
+    for (const id of removedPhotos) { await store.remove('photos', id); forgetPhoto(id); }
+    data.photoIds = photos.map((p) => p.id);
+    data.cardPhotoId = photos.find((p) => p.card)?.id || null;
+    delete data.photoId;
     writes.push({ store: 'leads', value: data });
     await store.putMany(writes);
     state.leads = isNew ? [...state.leads, data] : state.leads.map((l) => (l.id === data.id ? data : l));
@@ -795,11 +837,17 @@ function openLeadEditor(lead, prefill, extras = {}) {
   renderPhoto();
 }
 
-function viewPhoto(url) {
+/** Show a photo full screen. Tap anywhere to close; onDelete adds a Delete button. */
+function viewPhoto(url, { label = '', onDelete } = {}) {
+  if (!url) return;
   const close = () => animate(view, [{ opacity: 1 }, { opacity: 0 }], { duration: 200, easing: 'ease' }).then(() => view.remove());
-  const view = h('div', { class: 'photo-view', role: 'dialog', 'aria-modal': 'true', onClick: close },
-    h('img', { src: url, alt: '' }),
-    h('button', { type: 'button', class: 'icon-button glass close', 'aria-label': t('common.close'), onClick: close }, icon('close')));
+  const view = h('div', { class: 'photo-view', role: 'dialog', 'aria-modal': 'true', 'aria-label': label || null, onClick: close },
+    h('img', { src: url, alt: label }),
+    h('button', { type: 'button', class: 'icon-button glass close', 'aria-label': t('common.close'), onClick: close }, icon('close')),
+    onDelete ? h('button', {
+      type: 'button', class: 'button glass destructive photo-delete',
+      onClick: (e) => { e.stopPropagation(); onDelete(); close(); }
+    }, icon('trash'), t('photos.delete')) : null);
   document.body.append(view);
 }
 
@@ -1294,7 +1342,7 @@ function leadsScreen() {
   // Leads that only have a badge ID: suggest importing the organiser's list.
   const waiting = all.filter(isIdOnly).length;
   if (waiting && !state.rosters.has(show.id)) {
-    const input = fileInput('.csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', (file) => importRoster(show, file));
+    const input = fileInput('.csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', (file) => whileBusy(() => importRoster(show, file)));
     out.push(h('div', { class: 'callout' }, iconTile('listImport', 'brand'),
       h('h3', { text: t('leads.idOnly.title', { count: waiting }) }),
       h('p', { text: t('leads.idOnly.body') }),
@@ -1718,8 +1766,8 @@ function settingsScreen() {
   const storageValue = h('span', { class: 'row-value', text: '…' });
   store.isPersisted().then((p) => { storageValue.textContent = p ? t('settings.storage.persisted') : t('settings.storage.temporary'); });
 
-  const restoreInput = fileInput('application/json,.json', restoreBackup);
-  const mergeInput = fileInput('application/json,.json', mergeFromFile);
+  const restoreInput = fileInput('application/json,.json', (file) => whileBusy(() => restoreBackup(file)));
+  const mergeInput = fileInput('application/json,.json', (file) => whileBusy(() => mergeFromFile(file)));
 
   const tileRow = (tile, label, onClick) => h('button', { type: 'button', class: 'row with-tile', onClick },
     iconTile(tile[0], tile[1]), h('span', { class: 'row-label', text: label }));
@@ -1746,6 +1794,8 @@ function settingsScreen() {
     ], t('settings.data.footer')),
     section(t('settings.about'), [
       h('div', { class: 'row with-tile' }, iconTile('info', 'grey'), h('span', { class: 'row-label', text: t('settings.version') }), h('span', { class: 'row-value', text: APP_VERSION })),
+      navRow({ tile: ['sparkle', 'indigo'], label: t('news.title'), className: hasNews() ? 'has-dot' : '', onClick: openWhatsNew }),
+      (updates.row = updateRow()),
       h('div', { class: 'row with-tile' }, iconTile('doc', 'grey'), h('span', { class: 'row-label' }, t('settings.licenses'), h('span', { class: 'row-sub', text: t('settings.licenses.body') })))
     ])
   ];
@@ -1766,7 +1816,7 @@ async function sendToColleague() {
   }
   const leads = leadsOf(show.id);
   if (!leads.length) { toast(t('send.empty', { show: show.name })); return; }
-  const photoIds = leads.map((l) => l.photoId).filter(Boolean);
+  const photoIds = leads.flatMap(photoIdsOf);
   let includePhotos = photoIds.length > 0;
   let prepared = null;
 
@@ -1775,7 +1825,16 @@ async function sendToColleague() {
     prepared = null;
     sendButton.disabled = true;
     const photos = includePhotos ? await encodePhotos(photoIds) : [];
-    const file = buildShowFile({ show, leads: leads.map((l) => ({ ...shareable(l), photoId: includePhotos ? l.photoId : null })), photos, sentBy: me() });
+    // photoId (the first photo) is kept for colleagues still on a version before 1.6.0.
+    const file = buildShowFile({
+      show,
+      leads: leads.map((l) => {
+        const ids = includePhotos ? photoIdsOf(l) : [];
+        return { ...shareable(l), photoIds: ids, cardPhotoId: includePhotos ? (l.cardPhotoId || null) : null, photoId: ids[0] || null };
+      }),
+      photos,
+      sentBy: me()
+    });
     prepared = {
       blob: new Blob([JSON.stringify(file)], { type: 'application/json' }),
       name: `LeadLog-${fileSafe(show.name)}-${fileSafe(me())}.json`
@@ -1824,10 +1883,17 @@ async function mergeFromFile(file) {
   // The colleague's tags and countries are matched to this phone's.
   plan.add = plan.add.map((lead) => normalizeLead(lead, plan.target.type));
   for (const lead of plan.add) {
-    const photo = lead.photoId && photos.get(lead.photoId);
-    if (photo) {
-      try { writes.push({ store: 'photos', value: { id: photo.id, blob: base64ToBlob(photo.data, photo.type) } }); } catch { lead.photoId = null; }
-    } else lead.photoId = null;
+    const kept = [];
+    for (const id of lead.photoIds.slice(0, MAX_PHOTOS)) {
+      const photo = photos.get(id);
+      if (!photo) continue;
+      try {
+        writes.push({ store: 'photos', value: { id: photo.id, blob: base64ToBlob(photo.data, photo.type) } });
+        kept.push(id);
+      } catch { /* skip a damaged photo */ }
+    }
+    lead.photoIds = kept;
+    if (!kept.includes(lead.cardPhotoId)) lead.cardPhotoId = null;
     writes.push({ store: 'leads', value: lead });
   }
   await store.putMany(writes);
@@ -2014,20 +2080,201 @@ function updateNavbar() {
 
 /* ---------- Service worker and updates ---------- */
 
+const UPDATE_CHECK_EVERY = 30 * 60 * 1000;
+const IDLE_FOR = 2500; // no touches for this long before the update prompt may appear
+const AWAY_FOR = 10 * 60 * 1000; // coming back after this long counts as opening the app again
+
+const updates = {
+  registration: null,
+  waiting: null, // an installed update, ready to take over
+  info: null, // { version, required } from the waiting update
+  checking: false,
+  dismissed: false, // "Later" was tapped; asked again next time the app is opened
+  prompt: null,
+  applying: false,
+  lastCheck: 0,
+  row: null // the update row in Settings, when shown
+};
+let lastTouch = Date.now();
+let pickerOpenUntil = 0;
+let busyTasks = 0;
+
+/** Run a task the update prompt must not interrupt (sharing, importing). */
+async function whileBusy(task) {
+  busyTasks++;
+  try { return await task(); } finally { busyTasks--; }
+}
+
+/**
+ * The update prompt may appear only when nothing is going on: the app is in front,
+ * on Capture, Leads or Report, with nothing open on top (sheets, pages, the scanner,
+ * the camera or photo picker, menus, the keyboard), no task running, no Undo on
+ * offer, and no touch for a moment. Anything added later that opens on top is
+ * covered by the same checks.
+ */
+function isIdle() {
+  if (document.visibilityState !== 'visible') return false;
+  if (!['capture', 'leads', 'report'].includes(state.tab)) return false;
+  if (busyTasks > 0 || Date.now() < pickerOpenUntil) return false;
+  if (Date.now() - lastTouch < IDLE_FOR) return false;
+  if (document.documentElement.classList.contains('locked')) return false;
+  if (document.querySelector('[aria-modal="true"], .page, .sheet, .action-sheet, .sheet-backdrop')) return false;
+  const active = document.activeElement;
+  if (active && active.matches('input, textarea, select, [contenteditable="true"]')) return false;
+  if (document.querySelector('#toast.show button')) return false;
+  return true;
+}
+
+function watchActivity() {
+  const touched = () => { lastTouch = Date.now(); pickerOpenUntil = 0; };
+  for (const type of ['pointerdown', 'keydown', 'touchstart', 'wheel']) document.addEventListener(type, touched, { capture: true, passive: true });
+  window.addEventListener('scroll', () => { lastTouch = Date.now(); }, { passive: true });
+  // A file or photo picker opened from the app: wait until it's closed.
+  document.addEventListener('click', (e) => {
+    if (e.target instanceof HTMLInputElement && e.target.type === 'file') pickerOpenUntil = Date.now() + 10 * 60 * 1000;
+  }, true);
+  for (const type of ['change', 'cancel']) {
+    document.addEventListener(type, (e) => {
+      if (e.target instanceof HTMLInputElement && e.target.type === 'file') { pickerOpenUntil = 0; lastTouch = Date.now(); }
+    }, true);
+  }
+  let hiddenAt = 0;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); return; }
+    if (hiddenAt && Date.now() - hiddenAt > AWAY_FOR) updates.dismissed = false;
+    lastTouch = Date.now();
+    if (Date.now() - updates.lastCheck > 60 * 1000) checkForUpdate();
+  });
+  setInterval(() => {
+    if (document.visibilityState === 'visible' && Date.now() - updates.lastCheck >= UPDATE_CHECK_EVERY) checkForUpdate();
+    maybePromptUpdate();
+  }, 1000);
+}
+
+/** Ask a waiting update which version it is (and whether it's required). */
+function askUpdateInfo(worker) {
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    const timer = setTimeout(() => resolve({ version: null, required: false }), 1500);
+    channel.port1.onmessage = (e) => { clearTimeout(timer); resolve({ version: e.data?.version || null, required: Boolean(e.data?.required) }); };
+    try { worker.postMessage({ type: 'INFO' }, [channel.port2]); } catch { clearTimeout(timer); resolve({ version: null, required: false }); }
+  });
+}
+
+async function updateFound(worker) {
+  if (!worker || updates.waiting === worker) return;
+  updates.waiting = worker;
+  updates.info = await askUpdateInfo(worker);
+  refreshUpdateRow();
+  maybePromptUpdate();
+}
+
+function waitInstalled(worker, timeout) {
+  return new Promise((resolve) => {
+    if (!timeout || worker.state === 'installed' || worker.state === 'redundant') { resolve(); return; }
+    const timer = setTimeout(resolve, timeout);
+    worker.addEventListener('statechange', () => {
+      if (worker.state === 'installed' || worker.state === 'redundant' || worker.state === 'activated') { clearTimeout(timer); resolve(); }
+    });
+  });
+}
+
+/** Look for a new version. By hand (Settings), it says when there's nothing new. */
+async function checkForUpdate({ manual = false } = {}) {
+  const reg = updates.registration;
+  if (!reg || updates.checking || updates.applying) return;
+  updates.checking = true;
+  updates.lastCheck = Date.now();
+  refreshUpdateRow();
+  let failed = false;
+  try {
+    await reg.update();
+    if (reg.installing) await waitInstalled(reg.installing, manual ? 60 * 1000 : 0);
+  } catch {
+    failed = true;
+  }
+  updates.checking = false;
+  if (reg.waiting && navigator.serviceWorker.controller) await updateFound(reg.waiting);
+  else if (manual) toast(failed ? t('update.offline') : t('update.upToDate'));
+  refreshUpdateRow();
+}
+
+function maybePromptUpdate() {
+  if (!updates.waiting || updates.prompt || updates.applying) return;
+  if (updates.dismissed && !updates.info?.required) return;
+  if (!isIdle()) return;
+  const required = Boolean(updates.info?.required);
+  const version = updates.info?.version;
+  const message = [version ? t('update.body.version', { version }) : t('update.body'), required ? t('update.required') : ''].filter(Boolean).join(' ');
+  updates.prompt = alertDialog({
+    title: t('update.title'),
+    message,
+    buttons: [
+      ...(required ? [] : [{
+        label: t('update.later'),
+        onClick: (close) => { updates.dismissed = true; updates.prompt = null; close(); lastTouch = Date.now(); }
+      }]),
+      { label: t('update.install'), primary: true, onClick: (close, button) => applyUpdate(button) }
+    ]
+  });
+}
+
+/** Switch to the waiting version; the page reloads with it. Leads are untouched. */
+function applyUpdate(button) {
+  if (updates.applying) return;
+  updates.applying = true;
+  if (button) {
+    for (const b of button.parentElement.querySelectorAll('button')) b.disabled = true;
+    button.textContent = t('update.updating');
+  }
+  refreshUpdateRow();
+  const worker = updates.registration?.waiting || updates.waiting;
+  if (worker) worker.postMessage({ type: 'SKIP_WAITING' });
+  // The new version takes over and the page reloads (controllerchange); reload anyway if it doesn't.
+  setTimeout(() => window.location.reload(), 4000);
+}
+
+/** The Settings row: Check for Updates, Checking…, or Update to x.y.z. */
+function updateRow() {
+  let row;
+  if (updates.applying) {
+    row = h('div', { class: 'row with-tile' }, iconTile('update', 'green'), h('span', { class: 'row-label', text: t('update.updating') }));
+  } else if (updates.waiting) {
+    const version = updates.info?.version;
+    row = h('button', { type: 'button', class: 'row with-tile action', onClick: () => applyUpdate() },
+      iconTile('update', 'green'),
+      h('span', { class: 'row-label' }, version ? t('update.installVersion', { version }) : t('update.installNow'),
+        h('span', { class: 'row-sub', text: t('update.installNow.sub') })));
+  } else {
+    row = h('button', { type: 'button', class: 'row with-tile', disabled: updates.checking || !updates.registration, onClick: () => checkForUpdate({ manual: true }) },
+      iconTile('update', 'grey'),
+      h('span', { class: 'row-label', text: updates.checking ? t('update.checking') : t('update.check') }));
+  }
+  return row;
+}
+
+function refreshUpdateRow() {
+  if (!updates.row || !updates.row.isConnected) return;
+  const next = updateRow();
+  updates.row.replaceWith(next);
+  updates.row = next;
+}
+
 function registerServiceWorker() {
+  watchActivity();
   if (!('serviceWorker' in navigator)) return;
   navigator.serviceWorker.register('./sw.js').then((registration) => {
-    const offerUpdate = (worker) => {
-      toast(t('update.available'), { label: t('update.reload'), run: () => worker.postMessage({ type: 'SKIP_WAITING' }) });
-    };
-    if (registration.waiting && navigator.serviceWorker.controller) offerUpdate(registration.waiting);
+    updates.registration = registration;
+    refreshUpdateRow();
+    if (registration.waiting && navigator.serviceWorker.controller) updateFound(registration.waiting);
     registration.addEventListener('updatefound', () => {
       const worker = registration.installing;
       if (!worker) return;
       worker.addEventListener('statechange', () => {
-        if (worker.state === 'installed' && navigator.serviceWorker.controller) offerUpdate(worker);
+        if (worker.state === 'installed' && navigator.serviceWorker.controller) updateFound(worker);
       });
     });
+    checkForUpdate();
   }).catch(() => { /* the app still works without offline support */ });
 
   let reloading = false;
@@ -2035,6 +2282,32 @@ function registerServiceWorker() {
     if (reloading) return;
     reloading = true;
     window.location.reload();
+  });
+}
+
+/* ---------- What's New ---------- */
+
+const hasNews = () => state.settings.seenVersion !== APP_VERSION;
+
+function openWhatsNew() {
+  const lang = language() === 'cs' ? 'cs' : 'en';
+  const date = (iso) => new Date(`${iso}T12:00:00`).toLocaleDateString(locale(), { day: 'numeric', month: 'long', year: 'numeric' });
+  const [latest, ...older] = RELEASES;
+  if (hasNews()) {
+    state.settings.seenVersion = APP_VERSION;
+    store.setSetting('seenVersion', APP_VERSION);
+  }
+  pushPage({
+    title: t('news.title'),
+    onPop: () => render(),
+    render: () => [
+      section(t('news.version', { version: latest.version }),
+        latest[lang].map((line) => h('div', { class: 'row news-line' }, h('span', { class: 'row-label', text: line }))),
+        date(latest.date)),
+      section(t('news.history'), older.map((r) => h('div', { class: 'row news-entry' },
+        h('span', { class: 'row-label' }, h('span', { class: 'news-head' }, h('strong', { text: r.version }), h('span', { text: date(r.date) })),
+          h('span', { class: 'row-sub', text: r[lang].join(' ') })))))
+    ]
   });
 }
 

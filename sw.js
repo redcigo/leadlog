@@ -5,7 +5,9 @@
  */
 'use strict';
 
-const VERSION = '1.5.1';
+const VERSION = '1.6.0';
+// true when this version must be installed (the update prompt then has no "Later").
+const REQUIRED = false;
 const CACHE = `leadlog-${VERSION}`;
 // Business card reading (about 43 MB) is kept in its own cache, filled the first
 // time it is used, so app updates don't download it again.
@@ -34,6 +36,7 @@ const FILES = [
   './js/card-parser.js',
   './js/tags.js',
   './js/countries.js',
+  './js/whats-new.js',
   './vendor/jsqr.js',
   './vendor/qrcode.mjs',
   './icons/icon-192.png',
@@ -57,7 +60,10 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('message', (event) => {
-  if (event.data && event.data.type === 'SKIP_WAITING') self.skipWaiting();
+  if (!event.data) return;
+  if (event.data.type === 'SKIP_WAITING') self.skipWaiting();
+  // The app asks a waiting update which version it is, for the update prompt.
+  if (event.data.type === 'INFO' && event.ports[0]) event.ports[0].postMessage({ version: VERSION, required: REQUIRED });
 });
 
 self.addEventListener('fetch', (event) => {

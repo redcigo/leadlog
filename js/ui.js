@@ -238,6 +238,41 @@ export function actionSheet({ message, actions }) {
   });
 }
 
+/* ---------- Alert ---------- */
+
+/**
+ * iOS-style alert in the middle of the screen. Buttons sit side by side; the
+ * primary one is tinted. A button's onClick gets a close function and may keep
+ * the alert open (for example to show progress).
+ * @param {{title: string, message?: string, buttons: {label: string, primary?: boolean, onClick: (close: () => void, button: HTMLButtonElement) => void}[]}} opts
+ * @returns {{close: () => void, el: HTMLElement}}
+ */
+export function alertDialog({ title, message, buttons }) {
+  const titleId = `alert-${Math.random().toString(36).slice(2, 8)}`;
+  const backdrop = h('div', { class: 'alert-backdrop' });
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    el.classList.remove('open');
+    backdrop.classList.remove('open');
+    setTimeout(() => { el.remove(); backdrop.remove(); }, 260);
+  };
+  const el = h('div', { class: 'alert glass', role: 'alertdialog', 'aria-modal': 'true', 'aria-labelledby': titleId },
+    h('h2', { id: titleId, text: title }),
+    message ? h('p', { text: message }) : null,
+    h('div', { class: `alert-buttons${buttons.length === 1 ? ' single' : ''}` }, buttons.map((b) => {
+      const button = h('button', { type: 'button', class: `alert-button${b.primary ? ' primary' : ''}`, text: b.label });
+      button.addEventListener('click', () => b.onClick(close, button));
+      return button;
+    })));
+  document.body.append(backdrop, el);
+  requestAnimationFrame(() => requestAnimationFrame(() => { backdrop.classList.add('open'); el.classList.add('open'); }));
+  const primary = el.querySelector('.alert-button.primary') || el.querySelector('.alert-button');
+  if (primary) primary.focus({ preventScroll: true });
+  return { close, el };
+}
+
 /* ---------- Modal sheet ---------- */
 
 /**
